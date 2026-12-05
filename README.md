@@ -18,7 +18,7 @@ This project implements and analyzes weekly and monthly quantile trading strateg
 - Fractional shares allowed
 - Easy borrowing with repo rate = funding rate - 100 bps
 - Portfolio adjusts for realized/unrealized P&L
-- Funding rate: rolling 3-month LIBOR/SOFR
+- Funding rate: 3-month T-bill (FRED `DTB3`) as the SOFR proxy; longs pay it, shorts earn it minus 100 bps
 
 ### Performance Metrics
 - Sharpe ratio and other risk-adjusted metrics
@@ -50,3 +50,11 @@ This project implements and analyzes weekly and monthly quantile trading strateg
 ## Project Goals
 
 This study aims to evaluate the effectiveness of fundamental factor-based quantitative trading strategies and their impact on risk-adjusted returns. The research focuses on how dynamic position sizing and ratio change analysis can enhance portfolio performance compared to traditional static approaches.
+
+## Tests
+
+`test_backtest.py` checks the backtest engine and the ratio prep on synthetic data, with no Zacks, QuoteMedia or FRED access:
+
+```
+python -m pytest test_backtest.py -q
+```

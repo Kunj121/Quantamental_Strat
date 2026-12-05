@@ -1,819 +1,382 @@
-import pandas as pd
-from Quandl import *
-import Quandl.Quandl_Python_Tables_API as quandl_api
-from fredapi import Fred
 import os
 import itertools
+from typing import Optional
 
-import config
 import numpy as np
-
-
-
-def fred():
-    """
-    Loads Fred Data for 3 month sofr rate. Subtracts 100 bps to get repo rate
-    """
-    BPS  = 1.00
-    fred = Fred(api_key=config.FRED_API_KEY())
-
-    # Define the date range
-    start_date = '2017-01-01'
-    end_date = '2025-01-30'
-
-    # Fetch the DTB3 series data
-    dtb3_data = fred.get_series('DTB3', observation_start=start_date, observation_end=end_date)
-
-    df = pd.DataFrame(dtb3_data, columns=['Annualized Rate'])
-    df.dropna(inplace=True)  # Drop missing values
-    df['Adjuated_Rate'] = df['Annualized Rate'] - BPS
-
-    # Convert to daily rates
-    df['repo_rate'] = np.maximum(df['Adjuated_Rate'] / 365, -0.0002)  # -2% floor
-
-    df = df[['repo_rate']]
-
-    df.reset_index(inplace=True)
-    df.rename(columns={'index':'date'}, inplace=True)
-
-    # Display the data
-    return df
-
-
 import pandas as pd
-import numpy as np
+
+
+def fred(start_date: str = '2017-01-01',
+         end_date: str = '2025-01-30',
+         repo_spread_bps: float = 100.0) -> pd.DataFrame:
+    """
+    Load the 3-month T-bill rate (FRED DTB3) as the funding rate.
+
+    FRED serves DTB3 in percent (5.25 means 5.25%), so it is divided by 100.
+    The repo rate earned on short-sale proceeds is the funding rate minus
+    `repo_spread_bps`. Both columns are annualised decimals (0.0525 = 5.25%).
+    The repo rate can go negative when bills are under 1%; a short then pays.
+    """
+    import config
+    from fredapi import Fred
+
+    series = Fred(api_key=config.FRED_API_KEY()).get_series(
+        'DTB3', observation_start=start_date, observation_end=end_date).dropna()
+
+    df = pd.DataFrame({'funding_rate': series / 100.0})
+    df['repo_rate'] = df['funding_rate'] - repo_spread_bps / 10_000.0
+    df.index.name = 'date'
+    return df.reset_index()
+
+
+def attach_rates(df: pd.DataFrame, rates: pd.DataFrame) -> pd.DataFrame:
+    """
+    As-of merge the rates onto the daily panel.
+
+    An inner merge on date drops every trading day the bond market is shut
+    (Columbus Day, Veterans Day), which can delete a month-end. This keeps
+    every price row and carries the last published rate forward.
+    """
+    left = df.drop(columns=['funding_rate', 'repo_rate'], errors='ignore').copy()
+    left['date'] = pd.to_datetime(left['date'])
+    right = rates.copy()
+    right['date'] = pd.to_datetime(right['date'])
+    out = pd.merge_asof(left.sort_values('date'), right.sort_values('date'),
+                        on='date', direction='backward')
+    return out.sort_values(['ticker', 'date']).reset_index(drop=True)
+
 
 def calculate_ladder_weights(n_positions: int) -> np.ndarray:
     """
-    Calculate ladder weights that sum to 1.
+    Ladder weights that sum to 1, largest first.
     Example for 5 positions: [0.333, 0.267, 0.200, 0.133, 0.067]
     """
     steps = np.arange(n_positions, 0, -1)
-    weights = steps / steps.sum()
-    return weights
+    return steps / steps.sum()
+
 
 def calculate_equal_weights(n_positions: int) -> np.ndarray:
     """
-    Calculate equal weights that sum to 1.
+    Equal weights that sum to 1.
     Example for 5 positions: [0.2, 0.2, 0.2, 0.2, 0.2]
     """
     return np.ones(n_positions) / n_positions
 
-def execute_strategy(df: pd.DataFrame,
-                    ratio_column: str = 'daily P/E',
+
+# ---------------------------------------------------------------------------
+# Backtest engine
+# ---------------------------------------------------------------------------
+#
+# Every strategy below is the same monthly long-short loop with a different
+# score. The loop lives in one place so a fix applies to all of them.
+#
+# Conventions:
+#   * Positions are marked to the month-end close every month and the mark is
+#     reset, so each month books only that month's price change.
+#   * Longs pay the funding rate on their notional; shorts earn the repo rate
+#     on their proceeds. Both accrue on actual days held at the rate known at
+#     the previous rebalance.
+#   * ascending=True puts the lowest scores in the short book and the highest
+#     in the long book; ascending=False flips that.
+#   * With ladder weights the most extreme name on each side gets the largest
+#     weight.
+#   * Retention: a held name stays while it is inside the band
+#     n/N * (1 + retention_threshold) from its end; the rest of the side is
+#     filled with the best-ranked new names, so each side holds n names.
+#   * Every held name is rebalanced to its target weight each month and the
+#     traded notional is the change in shares, not the full position.
+#   * mkt_ret is the equal-weighted return of every name in the panel over the
+#     same month, used as the market for beta and downside beta.
+
+
+def _month_end_frames(df: pd.DataFrame) -> dict:
+    """Last row of each ticker in each month, keyed by monthly Period."""
+    df = df.copy()
+    df['date'] = pd.to_datetime(df['date'])
+    df['month'] = df['date'].dt.to_period('M')
+    last = df.sort_values(['ticker', 'date']).groupby(['month', 'ticker']).tail(1)
+    return {m: g.set_index('ticker') for m, g in last.groupby('month')}
+
+
+def _run_long_short(df: pd.DataFrame,
+                    score_fn,
                     initial_capital: float = 10_000_000,
-                    n_positions: int = 5,
+                    n_positions: Optional[int] = 5,
+                    long_short_ratio: Optional[float] = None,
                     retention_threshold: float = 0.1,
                     ascending: bool = True,
-                    equal_weight: bool = False) -> tuple[pd.DataFrame, float]:
+                    equal_weight: bool = False,
+                    gross_leverage: float = 1.0,
+                    start: Optional[str] = None,
+                    end: Optional[str] = '2024-06-30',
+                    universe_columns: bool = False) -> tuple[pd.DataFrame, float]:
     """
-    Execute a long-short trading strategy based on ranking by specified ratio.
+    Run the monthly long-short loop.
 
-    Args:
-        df: DataFrame with columns [date, ticker, adj_close, {ratio_column}, repo_rate]
-        ratio_column: Name of column to use for ranking positions
-        initial_capital: Starting capital for the strategy
-        n_positions: Number of positions to take on each side
-        retention_threshold: How close to the cutoff a stock needs to be to retain position
-        ascending: If True, shorts will be lowest ratio stocks. If False, shorts will be highest ratio stocks
-        equal_weight: If True, use equal weighting; if False, use ladder weighting
+    score_fn(eom, month, frames) returns a Series of scores indexed by ticker
+    holding only the names that are valid to trade this month.
+
+    gross_leverage is gross notional over capital. 1.0 means half the capital
+    long and half short; the README spec of capital = 10x gross is 0.1.
     """
-    capital = initial_capital
-    portfolio = {}
-    performance_data = []
+    for col in ('funding_rate', 'repo_rate'):
+        if col not in df.columns:
+            raise KeyError(f"'{col}' missing: run analysis.attach_rates(df, analysis.fred()) first")
 
-    # Calculate position weights based on weighting scheme
-    position_weights = calculate_equal_weights(n_positions) if equal_weight else calculate_ladder_weights(n_positions)
-
-    # Prepare data
     df = df.copy()
     df['date'] = pd.to_datetime(df['date'])
-    df['month'] = df['date'].dt.to_period('M')
-    df = df.sort_values(by=['date', 'ticker'])
+    if start is not None:
+        df = df[df['date'] >= pd.Timestamp(start)]
+    if end is not None:
+        df = df[df['date'] <= pd.Timestamp(end)]
 
-    for month, group in df.groupby('month'):
-        # Get end-of-month data
-        end_of_month_data = group.groupby('ticker').last().reset_index()
+    frames = _month_end_frames(df)
+    capital = float(initial_capital)
+    positions: dict[str, float] = {}      # ticker -> signed shares
+    marks: dict[str, float] = {}          # ticker -> last mark price
+    prev_prices = None                    # all month-end prices last month
+    prev_date = None
+    prev_rates = None                     # (funding, repo) at last rebalance
+    rows = []
 
-        # Handle missing or invalid ratio values
-        end_of_month_data[ratio_column] = pd.to_numeric(end_of_month_data[ratio_column], errors='coerce')
-        valid_mask = (
-            end_of_month_data[ratio_column].notna() &
-            (end_of_month_data[ratio_column] != np.inf) &
-            (end_of_month_data[ratio_column] > 0)
-        )
-        end_of_month_data = end_of_month_data[valid_mask].sort_values(ratio_column, ascending=ascending)
+    for month in sorted(frames):
+        eom = frames[month]
+        prices = eom['adj_close']
+        month_date = eom['date'].max()
 
-        # If no valid stocks this month, skip to next month
-        if len(end_of_month_data) == 0:
-            continue
-
-        # Calculate rank percentiles for retention threshold
-        end_of_month_data['rank_percentile'] = np.arange(len(end_of_month_data)) / len(end_of_month_data)
-
-        # Calculate retention thresholds
-        base_percentile = n_positions / len(end_of_month_data)
-        short_threshold = base_percentile * (1 + retention_threshold)
-        long_threshold = 1 - base_percentile * (1 + retention_threshold)
-
-        # Select stocks including retention threshold zone
-        short_stocks = end_of_month_data[end_of_month_data['rank_percentile'] <= short_threshold].head(n_positions).copy()
-        long_stocks = end_of_month_data[end_of_month_data['rank_percentile'] >= long_threshold].tail(n_positions).copy()
-
-        # Add weights based on scheme
-        if equal_weight:
-            short_stocks['weight'] = position_weights
-            long_stocks['weight'] = position_weights
-        else:
-            short_stocks['weight'] = position_weights[::-1]  # Reverse for shorts
-            long_stocks['weight'] = position_weights  # Highest weight to highest ratio
-
-        # Monthly totals
-        month_realized_pnl = 0
-        month_repo_costs = 0
-        month_notional_traded = 0
-        positions_to_close = []
-
-        # Calculate end of month P&L for all positions
-        for ticker, pos in portfolio.items():
-            stock_data = end_of_month_data[end_of_month_data['ticker'] == ticker]
-            stock_month_data = group[group['ticker'] == ticker]
-
-            # Get end of month price and check position retention
-            if len(stock_data) > 0:
-                current_price = stock_data['adj_close'].iloc[0]
-                rank_percentile = stock_data['rank_percentile'].iloc[0]
-
-                # Determine if position should be closed based on retention threshold
-                if pos['side'] == 'long':
-                    should_close = rank_percentile < long_threshold
-                else:  # short position
-                    should_close = rank_percentile > short_threshold
-            elif len(stock_month_data) > 0:
-                current_price = stock_month_data['adj_close'].iloc[-1]
-                should_close = True
+        # 1. Mark every held position to this month-end and reset the mark.
+        pnl = 0.0
+        long_notional = 0.0
+        short_notional = 0.0
+        for ticker, shares in positions.items():
+            old = marks[ticker]
+            px = prices.get(ticker, np.nan)
+            if not np.isfinite(px):
+                px = old                  # no print this month: hold the last mark
+            pnl += shares * (px - old)
+            marks[ticker] = px
+            if shares > 0:
+                long_notional += shares * old
             else:
-                print(f"Warning: Stock {ticker} disappeared - using entry price for closing")
-                current_price = pos['entry_price']
-                should_close = True
+                short_notional += -shares * old
 
-            # Add to monthly P&L
-            pnl = (current_price - pos['entry_price']) * pos['shares']
-            month_realized_pnl += pnl
+        # 2. Financing over the days since the last rebalance.
+        financing = 0.0
+        if prev_date is not None and prev_rates is not None:
+            days = (month_date - prev_date).days
+            funding, repo = prev_rates
+            financing = (repo * short_notional - funding * long_notional) * days / 365.0
 
-            # Add repo costs for shorts
-            if pos['side'] == 'short':
-                repo_cost = abs(pos['shares']) * pos['entry_price'] * pos['repo_rate']
-                month_repo_costs += repo_cost
+        capital += pnl + financing
 
-            if should_close:
-                positions_to_close.append(ticker)
+        # 3. Equal-weighted market return over the month.
+        mkt_ret = np.nan
+        if prev_prices is not None:
+            common = prices.index.intersection(prev_prices.index)
+            if len(common):
+                mkt_ret = float((prices[common] / prev_prices[common] - 1).mean())
 
-        # Update capital with month's total P&L and costs
-        capital += month_realized_pnl - month_repo_costs
+        # 4. Rank this month's valid names.
+        scores = score_fn(eom, month, frames)
+        scores = pd.to_numeric(scores, errors='coerce').replace([np.inf, -np.inf], np.nan).dropna()
+        scores = scores[scores.index.isin(prices.dropna().index)]
+        universe = len(scores)
 
-        # Remove closed positions
-        for ticker in positions_to_close:
-            del portfolio[ticker]
+        target: dict[str, float] = {}
+        n = 0
+        if universe >= 2:
+            ordered = scores.sort_values(ascending=ascending, kind='mergesort')
+            pct = pd.Series(np.arange(universe) / universe, index=ordered.index)
 
-        # Open/adjust positions with selected weighting
-        for stocks, side in [(long_stocks, 'long'), (short_stocks, 'short')]:
-            for _, row in stocks.iterrows():
-                position_capital = capital * row['weight'] / 2  # Divide by 2 as we split capital between long/short
-                shares = int(position_capital // row['adj_close'])
+            if long_short_ratio is not None:
+                n = int(universe * long_short_ratio)
+                base = long_short_ratio
+            else:
+                n = int(n_positions)
+                base = n / universe
+            n = max(1, min(n, universe // 2))
+            band = base * (1 + retention_threshold)
 
-                if shares == 0:
+            held_short = [t for t, s in positions.items() if s < 0 and t in pct.index and pct[t] <= band]
+            held_long = [t for t, s in positions.items() if s > 0 and t in pct.index and pct[t] >= 1 - band]
+
+            short_book = list(held_short)
+            for t in ordered.index:
+                if len(short_book) >= n:
+                    break
+                if t not in short_book and t not in held_long:
+                    short_book.append(t)
+            long_book = list(held_long)
+            for t in ordered.index[::-1]:
+                if len(long_book) >= n:
+                    break
+                if t not in long_book and t not in short_book:
+                    long_book.append(t)
+
+            # Most extreme first, so the ladder's largest weight lands there.
+            short_book = sorted(short_book[:n], key=lambda t: pct[t])
+            long_book = sorted(long_book[:n], key=lambda t: -pct[t])
+
+            weights = calculate_equal_weights if equal_weight else calculate_ladder_weights
+            side_gross = capital * gross_leverage / 2.0
+            for book, sign in ((long_book, 1.0), (short_book, -1.0)):
+                if not book:
                     continue
+                for t, w in zip(book, weights(len(book))):
+                    target[t] = sign * side_gross * w / prices[t]
 
-                if side == 'short':
-                    shares = -shares
+        # 5. Trade to target. Names that drop out are closed.
+        notional_traded = 0.0
+        for t in set(positions) | set(target):
+            px = prices.get(t, np.nan)
+            if not np.isfinite(px):
+                px = marks.get(t, np.nan)
+            notional_traded += abs(target.get(t, 0.0) - positions.get(t, 0.0)) * px
+        positions = target
+        marks = {t: float(prices[t]) for t in positions}
 
-                if row['ticker'] in portfolio:
-                    # Update existing position size
-                    old_pnl = (row['adj_close'] - portfolio[row['ticker']]['entry_price']) * portfolio[row['ticker']]['shares']
-                    month_realized_pnl += old_pnl
-                    if side == 'short':
-                        old_repo = abs(portfolio[row['ticker']]['shares']) * portfolio[row['ticker']]['entry_price'] * portfolio[row['ticker']]['repo_rate']
-                        month_repo_costs += old_repo
+        funding_now = eom['funding_rate'].dropna()
+        repo_now = eom['repo_rate'].dropna()
+        prev_rates = (float(funding_now.iloc[-1]) if len(funding_now) else 0.0,
+                      float(repo_now.iloc[-1]) if len(repo_now) else 0.0)
+        prev_date = month_date
+        prev_prices = prices
 
-                month_notional_traded += abs(shares) * row['adj_close']
-
-
-                portfolio[row['ticker']] = {
-                    'shares': shares,
-                    'entry_price': row['adj_close'],
-                    'repo_rate': row['repo_rate'],
-                    'side': side,
-                    'weight': row['weight']
-                }
-
-        # # Store monthly summary stats
-        # print(f"\nMonth: {month}")
-        # print(f"Sum Realized PnL: {month_realized_pnl:,.2f}")
-        # print(f"Sum Costs: {month_repo_costs:,.2f}")
-        # print(f"Capital: {capital:,.2f}")
-        # print(f"Num Positions: {len(portfolio)}")
-        # print(f"  Long: {sum(1 for pos in portfolio.values() if pos['side'] == 'long')}")
-        # print(f"  Short: {sum(1 for pos in portfolio.values() if pos['side'] == 'short')}"),
-
-        performance_data.append({
+        row = {
             'month': month,
-            'realized_pnl': month_realized_pnl,
-            'costs': month_repo_costs,
+            'realized_pnl': pnl,          # month's mark-to-market P&L on the book held into it
+            'costs': -financing,          # net financing paid (negative = earned)
             'capital': capital,
             'return': (capital - initial_capital) / initial_capital,
-            'num_positions': len(portfolio),
-            'num_long': sum(1 for pos in portfolio.values() if pos['side'] == 'long'),
-            'num_short': sum(1 for pos in portfolio.values() if pos['side'] == 'short'),
-            'notional_traded': month_notional_traded
+            'num_positions': len(positions),
+            'num_long': sum(1 for s in positions.values() if s > 0),
+            'num_short': sum(1 for s in positions.values() if s < 0),
+            'notional_traded': notional_traded,
+            'mkt_ret': mkt_ret,
+        }
+        if universe_columns:
+            row['universe_size'] = universe
+            row['target_positions'] = n
+        rows.append(row)
 
-        })
-
-
-
-    performance_data = pd.DataFrame(performance_data)
+    performance_data = pd.DataFrame(rows)
     performance_data['monthly_returns'] = performance_data['capital'].pct_change()
-    performance_data = performance_data[performance_data['month'] < '2024-07-31']
-
-    return pd.DataFrame(performance_data), capital
-
-
-import pandas as pd
-import numpy as np
-
-
-def execute_strategy_flex(df: pd.DataFrame,
-                    ratio_column: str = 'daily P/E',
-                    initial_capital: float = 10_000_000,
-                    long_short_ratio: float = 0.1,  # Back to using ratio instead of fixed N
-                    retention_threshold: float = 0.1,
-                    ascending: bool = True,
-                    equal_weight: bool = False) -> tuple[pd.DataFrame, float]:
-    """
-    Execute a long-short trading strategy based on ranking by specified ratio.
-
-    Args:
-        df: DataFrame with columns [date, ticker, adj_close, {ratio_column}, repo_rate]
-        ratio_column: Name of column to use for ranking positions
-        initial_capital: Starting capital for the strategy
-        long_short_ratio: Percentage of universe for long/short positions (e.g., 0.1 for top/bottom 10%)
-        retention_threshold: How close to the cutoff a stock needs to be to retain position
-        ascending: If True, shorts will be lowest ratio stocks. If False, shorts will be highest ratio stocks
-        equal_weight: If True, use equal weighting; if False, use ladder weighting
-    """
-    capital = initial_capital
-    portfolio = {}
-    performance_data = []
-
-    # Prepare data
-    df = df.copy()
-    df['date'] = pd.to_datetime(df['date'])
-    df['month'] = df['date'].dt.to_period('M')
-    df = df.sort_values(by=['date', 'ticker'])
-
-    for month, group in df.groupby('month'):
-        # Get end-of-month data
-        end_of_month_data = group.groupby('ticker').last().reset_index()
-
-        # Handle missing or invalid ratio values
-        end_of_month_data[ratio_column] = pd.to_numeric(end_of_month_data[ratio_column], errors='coerce')
-        valid_mask = (
-            end_of_month_data[ratio_column].notna() &
-            (end_of_month_data[ratio_column] != np.inf) &
-            (end_of_month_data[ratio_column] > 0)
-        )
-        end_of_month_data = end_of_month_data[valid_mask].sort_values(ratio_column, ascending=ascending)
-
-        # If no valid stocks this month, skip to next month
-        if len(end_of_month_data) == 0:
-            continue
-
-        # Calculate rank percentiles for retention threshold
-        end_of_month_data['rank_percentile'] = np.arange(len(end_of_month_data)) / len(end_of_month_data)
-
-        # Calculate number of positions and thresholds
-        n_positions = int(len(end_of_month_data) * long_short_ratio)
-        n_positions = max(1, min(n_positions, len(end_of_month_data) // 2))  # At least 1, at most half the universe
-
-        # Calculate retention thresholds
-        short_threshold = long_short_ratio * (1 + retention_threshold)
-        long_threshold = 1 - long_short_ratio * (1 + retention_threshold)
-
-        # Select stocks including retention threshold zone
-        short_stocks = end_of_month_data[end_of_month_data['rank_percentile'] <= short_threshold].head(n_positions).copy()
-        long_stocks = end_of_month_data[end_of_month_data['rank_percentile'] >= long_threshold].tail(n_positions).copy()
-
-        # Calculate weights for this month's positions
-        position_weights = calculate_equal_weights(n_positions) if equal_weight else calculate_ladder_weights(n_positions)
-
-        # Add weights based on scheme
-        if equal_weight:
-            short_stocks['weight'] = position_weights
-            long_stocks['weight'] = position_weights
-        else:
-            short_stocks['weight'] = position_weights[::-1]  # Reverse for shorts
-            long_stocks['weight'] = position_weights  # Highest weight to highest ratio
-
-        # Monthly totals
-        month_realized_pnl = 0
-        month_repo_costs = 0
-        month_notional_traded = 0
-        positions_to_close = []
-
-        # Calculate end of month P&L for all positions
-        for ticker, pos in portfolio.items():
-            stock_data = end_of_month_data[end_of_month_data['ticker'] == ticker]
-            stock_month_data = group[group['ticker'] == ticker]
-
-            # Get end of month price and check position retention
-            if len(stock_data) > 0:
-                current_price = stock_data['adj_close'].iloc[0]
-                rank_percentile = stock_data['rank_percentile'].iloc[0]
-
-                # Determine if position should be closed based on retention threshold
-                if pos['side'] == 'long':
-                    should_close = rank_percentile < long_threshold
-                else:  # short position
-                    should_close = rank_percentile > short_threshold
-            elif len(stock_month_data) > 0:
-                current_price = stock_month_data['adj_close'].iloc[-1]
-                should_close = True
-            else:
-                print(f"Warning: Stock {ticker} disappeared - using entry price for closing")
-                current_price = pos['entry_price']
-                should_close = True
-
-            # Add to monthly P&L
-            pnl = (current_price - pos['entry_price']) * pos['shares']
-            month_realized_pnl += pnl
-
-            # Add repo costs for shorts
-            if pos['side'] == 'short':
-                repo_cost = abs(pos['shares']) * pos['entry_price'] * pos['repo_rate']
-                month_repo_costs += repo_cost
-
-            if should_close:
-                positions_to_close.append(ticker)
-
-        # Update capital with month's total P&L and costs
-        capital += month_realized_pnl - month_repo_costs
-
-        # Remove closed positions
-        for ticker in positions_to_close:
-            del portfolio[ticker]
-
-        # Open/adjust positions with selected weighting
-        for stocks, side in [(long_stocks, 'long'), (short_stocks, 'short')]:
-            for _, row in stocks.iterrows():
-                position_capital = capital * row['weight'] / 2  # Divide by 2 as we split capital between long/short
-                shares = int(position_capital // row['adj_close'])
-
-                if shares == 0:
-                    continue
-
-                if side == 'short':
-                    shares = -shares
-
-                if row['ticker'] in portfolio:
-                    # Update existing position size
-                    old_pnl = (row['adj_close'] - portfolio[row['ticker']]['entry_price']) * portfolio[row['ticker']]['shares']
-                    month_realized_pnl += old_pnl
-                    if side == 'short':
-                        old_repo = abs(portfolio[row['ticker']]['shares']) * portfolio[row['ticker']]['entry_price'] * portfolio[row['ticker']]['repo_rate']
-                        month_repo_costs += old_repo
-
-
-                month_notional_traded += abs(shares) * row['adj_close']
-
-
-                portfolio[row['ticker']] = {
-                    'shares': shares,
-                    'entry_price': row['adj_close'],
-                    'repo_rate': row['repo_rate'],
-                    'side': side,
-                    'weight': row['weight']
-                }
-        #
-        # # Store monthly summary stats
-        # print(f"\nMonth: {month}")
-        # print(f"Sum Realized PnL: {month_realized_pnl:,.2f}")
-        # print(f"Sum Costs: {month_repo_costs:,.2f}")
-        # print(f"Capital: {capital:,.2f}")
-        # print(f"Number of stocks in universe: {len(end_of_month_data)}")
-        # print(f"Target positions per side: {n_positions}")
-        # print(f"Actual positions: {len(portfolio)}")
-        # print(f"  Long: {sum(1 for pos in portfolio.values() if pos['side'] == 'long')}")
-        # print(f"  Short: {sum(1 for pos in portfolio.values() if pos['side'] == 'short')}")
-
-        performance_data.append({
-            'month': month,
-            'realized_pnl': month_realized_pnl,
-            'costs': month_repo_costs,
-            'capital': capital,
-            'return': (capital - initial_capital) / initial_capital,
-            'universe_size': len(end_of_month_data),
-            'target_positions': n_positions,
-            'num_positions': len(portfolio),
-            'num_long': sum(1 for pos in portfolio.values() if pos['side'] == 'long'),
-            'num_short': sum(1 for pos in portfolio.values() if pos['side'] == 'short'),
-            'notional_traded': month_notional_traded  # New column added
-
-        })
-
-    performance_data = pd.DataFrame(performance_data)
-    performance_data['monthly_returns'] = performance_data['capital'].pct_change()
-
-    return pd.DataFrame(performance_data), capital
-
-
-def execute_strategy_multiple_ratio(df: pd.DataFrame,
-                     ratio_columns: list[str] = ['daily P/E', 'P/B'],  # Changed to accept list of ratios
-                     initial_capital: float = 10_000_000,
-                     n_positions: int = 5,
-                     retention_threshold: float = 0.1,
-                     ascending: bool = True,
-                     equal_weight: bool = False) -> tuple[pd.DataFrame, float]:
-    """
-    Execute a long-short trading strategy based on ranking by multiple specified ratios.
-
-    Args:
-        df: DataFrame with columns [date, ticker, adj_close, {ratio_columns}, repo_rate]
-        ratio_columns: List of column names to use for ranking positions
-        initial_capital: Starting capital for the strategy
-        n_positions: Number of positions to take on each side
-        retention_threshold: How close to the cutoff a stock needs to be to retain position
-        ascending: If True, shorts will be lowest combined ratio stocks. If False, shorts will be highest combined ratio stocks
-        equal_weight: If True, use equal weighting; if False, use ladder weighting
-    """
-    capital = initial_capital
-    portfolio = {}
-    performance_data = []
-
-    # Calculate position weights based on weighting scheme
-    position_weights = calculate_equal_weights(n_positions) if equal_weight else calculate_ladder_weights(n_positions)
-
-    # Prepare data
-    df = df.copy()
-    df['date'] = pd.to_datetime(df['date'])
-    df['month'] = df['date'].dt.to_period('M')
-    df = df.sort_values(by=['date', 'ticker'])
-
-    for month, group in df.groupby('month'):
-        # Get end-of-month data
-        end_of_month_data = group.groupby('ticker').last().reset_index()
-
-        # Handle missing or invalid ratio values for all ratio columns
-        valid_mask = pd.Series(True, index=end_of_month_data.index)
-
-        for ratio_column in ratio_columns:
-            end_of_month_data[ratio_column] = pd.to_numeric(end_of_month_data[ratio_column], errors='coerce')
-            column_mask = (
-                    end_of_month_data[ratio_column].notna() &
-                    (end_of_month_data[ratio_column] != np.inf) &
-                    (end_of_month_data[ratio_column] > 0)
-            )
-            valid_mask &= column_mask
-
-        end_of_month_data = end_of_month_data[valid_mask]
-
-        # If no valid stocks this month, skip to next month
-        if len(end_of_month_data) == 0:
-            continue
-
-        # Calculate normalized ranks for each ratio
-        for ratio_column in ratio_columns:
-            rank_col = f'{ratio_column}_rank'
-            end_of_month_data[rank_col] = end_of_month_data[ratio_column].rank(ascending=ascending)
-            # Normalize ranks to 0-1 scale
-            end_of_month_data[rank_col] = (end_of_month_data[rank_col] - 1) / (len(end_of_month_data) - 1)
-
-        # Calculate combined rank (average of normalized ranks)
-        rank_columns = [f'{ratio_column}_rank' for ratio_column in ratio_columns]
-        end_of_month_data['combined_rank'] = end_of_month_data[rank_columns].mean(axis=1)
-
-        # Sort by combined rank and calculate percentiles
-        end_of_month_data = end_of_month_data.sort_values('combined_rank', ascending=ascending)
-        end_of_month_data['rank_percentile'] = np.arange(len(end_of_month_data)) / len(end_of_month_data)
-
-        # Calculate retention thresholds
-        base_percentile = n_positions / len(end_of_month_data)
-        short_threshold = base_percentile * (1 + retention_threshold)
-        long_threshold = 1 - base_percentile * (1 + retention_threshold)
-
-        # Select stocks including retention threshold zone
-        short_stocks = end_of_month_data[end_of_month_data['rank_percentile'] <= short_threshold].head(
-            n_positions).copy()
-        long_stocks = end_of_month_data[end_of_month_data['rank_percentile'] >= long_threshold].tail(n_positions).copy()
-
-        # Add weights based on scheme
-        if equal_weight:
-            short_stocks['weight'] = position_weights
-            long_stocks['weight'] = position_weights
-        else:
-            short_stocks['weight'] = position_weights[::-1]  # Reverse for shorts
-            long_stocks['weight'] = position_weights  # Highest weight to highest ratio
-
-        # Monthly totals
-        month_realized_pnl = 0
-        month_repo_costs = 0
-        positions_to_close = []
-        month_notional_traded = 0
-
-        # Calculate end of month P&L for all positions
-        for ticker, pos in portfolio.items():
-            stock_data = end_of_month_data[end_of_month_data['ticker'] == ticker]
-            stock_month_data = group[group['ticker'] == ticker]
-
-            # Get end of month price and check position retention
-            if len(stock_data) > 0:
-                current_price = stock_data['adj_close'].iloc[0]
-                rank_percentile = stock_data['rank_percentile'].iloc[0]
-
-                # Determine if position should be closed based on retention threshold
-                if pos['side'] == 'long':
-                    should_close = rank_percentile < long_threshold
-                else:  # short position
-                    should_close = rank_percentile > short_threshold
-            elif len(stock_month_data) > 0:
-                current_price = stock_month_data['adj_close'].iloc[-1]
-                should_close = True
-            else:
-                print(f"Warning: Stock {ticker} disappeared - using entry price for closing")
-                current_price = pos['entry_price']
-                should_close = True
-
-            # Add to monthly P&L
-            pnl = (current_price - pos['entry_price']) * pos['shares']
-            month_realized_pnl += pnl
-
-            # Add repo costs for shorts
-            if pos['side'] == 'short':
-                repo_cost = abs(pos['shares']) * pos['entry_price'] * pos['repo_rate']
-                month_repo_costs += repo_cost
-
-            if should_close:
-                positions_to_close.append(ticker)
-
-        # Update capital with month's total P&L and costs
-        capital += month_realized_pnl - month_repo_costs
-
-        # Remove closed positions
-        for ticker in positions_to_close:
-            del portfolio[ticker]
-
-        # Open/adjust positions with selected weighting
-        for stocks, side in [(long_stocks, 'long'), (short_stocks, 'short')]:
-            for _, row in stocks.iterrows():
-                position_capital = capital * row['weight'] / 2  # Divide by 2 as we split capital between long/short
-                shares = int(position_capital // row['adj_close'])
-
-                if shares == 0:
-                    continue
-
-                if side == 'short':
-                    shares = -shares
-
-                if row['ticker'] in portfolio:
-                    # Update existing position size
-                    old_pnl = (row['adj_close'] - portfolio[row['ticker']]['entry_price']) * portfolio[row['ticker']][
-                        'shares']
-                    month_realized_pnl += old_pnl
-                    if side == 'short':
-                        old_repo = abs(portfolio[row['ticker']]['shares']) * portfolio[row['ticker']]['entry_price'] * \
-                                   portfolio[row['ticker']]['repo_rate']
-                        month_repo_costs += old_repo
-
-                month_notional_traded += abs(shares) * row['adj_close']
-
-                portfolio[row['ticker']] = {
-                    'shares': shares,
-                    'entry_price': row['adj_close'],
-                    'repo_rate': row['repo_rate'],
-                    'side': side,
-                    'weight': row['weight']
-                }
-
-        # Store monthly summary stats
-        # print(f"\nMonth: {month}")
-        # print(f"Sum Realized PnL: {month_realized_pnl:,.2f}")
-        # print(f"Sum Costs: {month_repo_costs:,.2f}")
-        # print(f"Capital: {capital:,.2f}")
-        # print(f"Num Positions: {len(portfolio)}")
-        # print(f"  Long: {sum(1 for pos in portfolio.values() if pos['side'] == 'long')}")
-        # print(f"  Short: {sum(1 for pos in portfolio.values() if pos['side'] == 'short')}")
-
-        performance_data.append({
-            'month': month,
-            'realized_pnl': month_realized_pnl,
-            'costs': month_repo_costs,
-            'capital': capital,
-            'return': (capital - initial_capital) / initial_capital,
-            'num_positions': len(portfolio),
-            'num_long': sum(1 for pos in portfolio.values() if pos['side'] == 'long'),
-            'num_short': sum(1 for pos in portfolio.values() if pos['side'] == 'short'),
-            'notional_traded': month_notional_traded  # New column added
-        })
-
-    performance_data = pd.DataFrame(performance_data)
-    performance_data['monthly_returns'] = performance_data['capital'].pct_change()
-
     return performance_data, capital
 
 
-def execute_strategy_ratio_change(df: pd.DataFrame,
+def _positive_ratio(ratio_column: str):
+    def score(eom, month, frames):
+        s = pd.to_numeric(eom[ratio_column], errors='coerce')
+        return s[s > 0]
+    return score
+
+
+def execute_strategy(df: pd.DataFrame,
                      ratio_column: str = 'daily P/E',
                      initial_capital: float = 10_000_000,
                      n_positions: int = 5,
                      retention_threshold: float = 0.1,
                      ascending: bool = True,
                      equal_weight: bool = False,
-                     lookback_periods: int = 1) -> tuple[pd.DataFrame, float]:
+                     **kwargs) -> tuple[pd.DataFrame, float]:
     """
-    Execute a long-short trading strategy based on changes in fundamental ratios.
+    Long-short on one ratio, n_positions names a side.
 
-    Args:
-        df: DataFrame with columns [date, ticker, adj_close, {ratio_column}, repo_rate]
-        ratio_column: Name of column to use for ranking positions
-        initial_capital: Starting capital for the strategy
-        n_positions: Number of positions to take on each side
-        retention_threshold: How close to the cutoff a stock needs to be to retain position
-        ascending: If True, shorts will be stocks with largest ratio decrease
-        lookback_periods: Number of months to look back for calculating changes
+    ascending=True shorts the lowest ratios and buys the highest.
+    Extra keyword arguments (gross_leverage, start, end) go to the engine.
     """
-    capital = initial_capital
-    portfolio = {}
-    performance_data = []
+    return _run_long_short(df, _positive_ratio(ratio_column),
+                           initial_capital=initial_capital,
+                           n_positions=n_positions,
+                           retention_threshold=retention_threshold,
+                           ascending=ascending,
+                           equal_weight=equal_weight,
+                           **kwargs)
 
-    # Calculate position weights based on weighting scheme
-    position_weights = calculate_equal_weights(n_positions) if equal_weight else calculate_ladder_weights(n_positions)
 
-    # Prepare data
-    df = df.copy()
-    df['date'] = pd.to_datetime(df['date'])
-    df['month'] = df['date'].dt.to_period('M')
-    df = df.sort_values(by=['date', 'ticker'])
+def execute_strategy_flex(df: pd.DataFrame,
+                          ratio_column: str = 'daily P/E',
+                          initial_capital: float = 10_000_000,
+                          long_short_ratio: float = 0.1,
+                          retention_threshold: float = 0.1,
+                          ascending: bool = True,
+                          equal_weight: bool = False,
+                          **kwargs) -> tuple[pd.DataFrame, float]:
+    """Long-short on one ratio with a fraction of the universe on each side."""
+    return _run_long_short(df, _positive_ratio(ratio_column),
+                           initial_capital=initial_capital,
+                           n_positions=None,
+                           long_short_ratio=long_short_ratio,
+                           retention_threshold=retention_threshold,
+                           ascending=ascending,
+                           equal_weight=equal_weight,
+                           universe_columns=True,
+                           **kwargs)
 
-    for month, group in df.groupby('month'):
-        # Get end-of-month data
-        end_of_month_data = group.groupby('ticker').last().reset_index()
 
-        # Get previous period's data for ratio change calculation
-        previous_month = month - lookback_periods
-        previous_data = df[df['month'] == previous_month].groupby('ticker').last().reset_index()
+def execute_strategy_multiple_ratio(df: pd.DataFrame,
+                                    ratio_columns: list[str] = ['daily P/E', 'daily D/M'],
+                                    initial_capital: float = 10_000_000,
+                                    n_positions: int = 5,
+                                    retention_threshold: float = 0.1,
+                                    ascending: bool = True,
+                                    equal_weight: bool = False,
+                                    **kwargs) -> tuple[pd.DataFrame, float]:
+    """
+    Long-short on the average percentile rank of several ratios.
 
-        # Calculate ratio changes
-        end_of_month_data = end_of_month_data.merge(
-            previous_data[['ticker', ratio_column]],
-            on='ticker',
-            how='left',
-            suffixes=('', '_prev')
-        )
+    Each ratio is ranked low-to-high and the ranks are averaged. The engine
+    then applies `ascending` once. (The old code applied it twice, so
+    ascending=False gave the same book as ascending=True.)
+    """
+    def score(eom, month, frames):
+        block = eom[ratio_columns].apply(pd.to_numeric, errors='coerce')
+        block = block[(block > 0).all(axis=1)]
+        if len(block) < 2:
+            return pd.Series(dtype=float)
+        ranks = (block.rank(ascending=True) - 1) / (len(block) - 1)
+        return ranks.mean(axis=1)
 
-        # Calculate percentage change in ratio
-        change_col = f'{ratio_column}_change'
-        end_of_month_data[change_col] = (
-                (end_of_month_data[ratio_column] - end_of_month_data[f'{ratio_column}_prev']) /
-                end_of_month_data[f'{ratio_column}_prev']
-        )
+    return _run_long_short(df, score,
+                           initial_capital=initial_capital,
+                           n_positions=n_positions,
+                           retention_threshold=retention_threshold,
+                           ascending=ascending,
+                           equal_weight=equal_weight,
+                           **kwargs)
 
-        # Handle missing or invalid ratio values
-        valid_mask = (
-                end_of_month_data[change_col].notna() &
-                (end_of_month_data[change_col] != np.inf) &
-                (end_of_month_data[change_col] != -np.inf)
-        )
-        end_of_month_data = end_of_month_data[valid_mask].sort_values(change_col, ascending=ascending)
 
-        # If no valid stocks this month, skip to next month
-        if len(end_of_month_data) == 0:
-            continue
+def execute_strategy_ratio_change(df: pd.DataFrame,
+                                  ratio_column: str = 'daily P/E',
+                                  initial_capital: float = 10_000_000,
+                                  n_positions: int = 5,
+                                  retention_threshold: float = 0.1,
+                                  ascending: bool = True,
+                                  equal_weight: bool = False,
+                                  lookback_periods: int = 1,
+                                  **kwargs) -> tuple[pd.DataFrame, float]:
+    """
+    Long-short on the percentage change of a ratio over `lookback_periods` months.
 
-        # Calculate rank percentiles for retention threshold
-        end_of_month_data['rank_percentile'] = np.arange(len(end_of_month_data)) / len(end_of_month_data)
+    Note: inside a quarter the fundamentals are fixed, so the change in a daily
+    price-scaled ratio is mostly the stock's own price return over the window.
+    """
+    def score(eom, month, frames):
+        prev = frames.get(month - lookback_periods)
+        if prev is None:
+            return pd.Series(dtype=float)
+        now = pd.to_numeric(eom[ratio_column], errors='coerce')
+        before = pd.to_numeric(prev[ratio_column], errors='coerce').reindex(now.index)
+        before = before.where(before != 0)
+        return (now - before) / before.abs()
 
-        # Calculate retention thresholds
-        base_percentile = n_positions / len(end_of_month_data)
-        short_threshold = base_percentile * (1 + retention_threshold)
-        long_threshold = 1 - base_percentile * (1 + retention_threshold)
-
-        # Select stocks including retention threshold zone
-        short_stocks = end_of_month_data[end_of_month_data['rank_percentile'] <= short_threshold].head(
-            n_positions).copy()
-        long_stocks = end_of_month_data[end_of_month_data['rank_percentile'] >= long_threshold].tail(n_positions).copy()
-
-        # Add weights based on scheme
-        if equal_weight:
-            short_stocks['weight'] = position_weights
-            long_stocks['weight'] = position_weights
-        else:
-            short_stocks['weight'] = position_weights[::-1]  # Reverse for shorts
-            long_stocks['weight'] = position_weights  # Highest weight to highest ratio change
-
-        # Monthly totals
-        month_realized_pnl = 0
-        month_repo_costs = 0
-        positions_to_close = []
-        month_notional_traded = 0
-
-        # Calculate end of month P&L for all positions
-        for ticker, pos in portfolio.items():
-            stock_data = end_of_month_data[end_of_month_data['ticker'] == ticker]
-            stock_month_data = group[group['ticker'] == ticker]
-
-            # Get end of month price and check position retention
-            if len(stock_data) > 0:
-                current_price = stock_data['adj_close'].iloc[0]
-                rank_percentile = stock_data['rank_percentile'].iloc[0]
-
-                # Determine if position should be closed based on retention threshold
-                if pos['side'] == 'long':
-                    should_close = rank_percentile < long_threshold
-                else:  # short position
-                    should_close = rank_percentile > short_threshold
-            elif len(stock_month_data) > 0:
-                current_price = stock_month_data['adj_close'].iloc[-1]
-                should_close = True
-            else:
-                print(f"Warning: Stock {ticker} disappeared - using entry price for closing")
-                current_price = pos['entry_price']
-                should_close = True
-
-            # Add to monthly P&L
-            pnl = (current_price - pos['entry_price']) * pos['shares']
-            month_realized_pnl += pnl
-
-            # Add repo costs for shorts
-            if pos['side'] == 'short':
-                repo_cost = abs(pos['shares']) * pos['entry_price'] * pos['repo_rate']
-                month_repo_costs += repo_cost
-
-            if should_close:
-                positions_to_close.append(ticker)
-
-        # Update capital with month's total P&L and costs
-        capital += month_realized_pnl - month_repo_costs
-
-        # Remove closed positions
-        for ticker in positions_to_close:
-            del portfolio[ticker]
-
-        # Open/adjust positions with selected weighting
-        for stocks, side in [(long_stocks, 'long'), (short_stocks, 'short')]:
-            for _, row in stocks.iterrows():
-                position_capital = capital * row['weight'] / 2  # Divide by 2 as we split capital between long/short
-                shares = int(position_capital // row['adj_close'])
-
-                if shares == 0:
-                    continue
-
-                if side == 'short':
-                    shares = -shares
-
-                if row['ticker'] in portfolio:
-                    # Update existing position size
-                    old_pnl = (row['adj_close'] - portfolio[row['ticker']]['entry_price']) * portfolio[row['ticker']][
-                        'shares']
-                    month_realized_pnl += old_pnl
-                    if side == 'short':
-                        old_repo = abs(portfolio[row['ticker']]['shares']) * portfolio[row['ticker']]['entry_price'] * \
-                                   portfolio[row['ticker']]['repo_rate']
-                        month_repo_costs += old_repo
-
-                month_notional_traded += abs(shares) * row['adj_close']
-
-                portfolio[row['ticker']] = {
-                    'shares': shares,
-                    'entry_price': row['adj_close'],
-                    'repo_rate': row['repo_rate'],
-                    'side': side,
-                    'weight': row['weight']
-                }
-
-        # Store monthly summary stats
-        # print(f"\nMonth: {month}")
-        # print(f"Sum Realized PnL: {month_realized_pnl:,.2f}")
-        # print(f"Sum Costs: {month_repo_costs:,.2f}")
-        # print(f"Capital: {capital:,.2f}")
-        # print(f"Num Positions: {len(portfolio)}")
-        # print(f"  Long: {sum(1 for pos in portfolio.values() if pos['side'] == 'long')}")
-        # print(f"  Short: {sum(1 for pos in portfolio.values() if pos['side'] == 'short')}")
-
-        performance_data.append({
-            'month': month,
-            'realized_pnl': month_realized_pnl,
-            'costs': month_repo_costs,
-            'capital': capital,
-            'return': (capital - initial_capital) / initial_capital,
-            'num_positions': len(portfolio),
-            'num_long': sum(1 for pos in portfolio.values() if pos['side'] == 'long'),
-            'num_short': sum(1 for pos in portfolio.values() if pos['side'] == 'short'),
-            'notional_traded': month_notional_traded  # New column added
-        })
-
-    performance_data = pd.DataFrame(performance_data)
-    performance_data['monthly_returns'] = performance_data['capital'].pct_change()
-
-    return performance_data, capital
+    return _run_long_short(df, score,
+                           initial_capital=initial_capital,
+                           n_positions=n_positions,
+                           retention_threshold=retention_threshold,
+                           ascending=ascending,
+                           equal_weight=equal_weight,
+                           **kwargs)
 
 
 # def optimize_strategy(
@@ -1063,57 +626,65 @@ def plot_overlayed_strategies(strategy_data_list: list, strategy_names: list):
     plt.show()
 
 
-def calculate_risk_metrics(performance_data: pd.DataFrame) -> dict:
-    """
-    Computes Sharpe ratios, downside beta, tail metrics, maximum drawdown,
-    and comparisons of P&L to traded notional.
+def _risk_metrics(capital: pd.Series,
+                  notional: pd.Series,
+                  market: Optional[pd.Series],
+                  periods_per_year: int = 12) -> dict:
+    """Shared metric maths. Returns are monthly, so annualise with sqrt(12)."""
+    returns = capital.pct_change()
+    r = returns.dropna()
 
-    Args:
-        performance_data (pd.DataFrame): DataFrame containing ['date', 'capital', 'returns', 'notional_traded'].
+    sharpe_ratio = r.mean() / r.std() * np.sqrt(periods_per_year)
 
-    Returns:
-        dict: Dictionary containing calculated risk metrics.
-    """
-    performance_data = performance_data.copy()
-    performance_data['returns'] = performance_data['capital'].pct_change().dropna()
+    beta = np.nan
+    downside_beta = np.nan
+    if market is not None:
+        pair = pd.concat([returns, market], axis=1, keys=['s', 'm']).dropna()
+        if len(pair) > 2:
+            beta = pair['s'].cov(pair['m']) / pair['m'].var()
+        down = pair[pair['m'] < 0]
+        if len(down) > 2:
+            downside_beta = down['s'].cov(down['m']) / down['m'].var()
 
-    # Sharpe Ratio Calculation
-    sharpe_ratio = performance_data['returns'].mean() / performance_data['returns'].std() * np.sqrt(252)
-
-    # Downside Beta Calculation
-    market_downside = performance_data[performance_data['returns'] < 0]['returns']
-    downside_beta = market_downside.cov(performance_data['returns']) / market_downside.var() if len(
-        market_downside) > 0 else np.nan
-
-    # Maximum Drawdown Calculation
-    cumulative_capital = performance_data['capital'].cummax()
-    drawdown = (performance_data['capital'] - cumulative_capital) / cumulative_capital
+    drawdown = capital / capital.cummax() - 1
     max_drawdown = drawdown.min()
 
-    # Tail Risk Metrics (5% VaR & CVaR)
-    var_5 = np.percentile(performance_data['returns'].dropna(), 5)
-    cvar_5 = performance_data['returns'][performance_data['returns'] <= var_5].mean()
+    var_5 = np.percentile(r, 5)
+    cvar_5 = r[r <= var_5].mean()
 
-    # P&L to Notional Comparison
-    pl_to_notional = (performance_data['capital'].diff() / performance_data['notional_traded']).mean()
+    total_notional = notional.sum()
+    pl_to_notional = (capital.iloc[-1] - capital.iloc[0]) / total_notional if total_notional else np.nan
 
-    metrics = {
+    return {
         'Sharpe Ratio': sharpe_ratio,
+        'Beta': beta,
         'Downside Beta': downside_beta,
         'Max Drawdown': max_drawdown,
         'VaR 5%': var_5,
         'CVaR 5%': cvar_5,
-        'P&L to Notional': pl_to_notional
+        'P&L to Notional': pl_to_notional,
     }
 
+
+def calculate_risk_metrics(performance_data: pd.DataFrame,
+                           market_returns: Optional[pd.Series] = None,
+                           periods_per_year: int = 12) -> pd.DataFrame:
+    """
+    Sharpe, beta and downside beta against the market, tail metrics, maximum
+    drawdown, and total P&L over total traded notional.
+
+    The market defaults to the `mkt_ret` column the engine writes (the
+    equal-weighted panel). Pass `market_returns` aligned to the rows to use
+    SPY instead. Downside beta is the beta over the months the market fell.
+    """
+    market = market_returns
+    if market is None and 'mkt_ret' in performance_data.columns:
+        market = performance_data['mkt_ret']
+    metrics = _risk_metrics(performance_data['capital'],
+                            performance_data['notional_traded'],
+                            market, periods_per_year)
     metrics_df = pd.DataFrame(metrics.items(), columns=['Metric', 'Value'])
-    metrics_df.set_index('Metric', inplace=True)
-
-    return metrics_df
-
-
-import pandas as pd
-import numpy as np
+    return metrics_df.set_index('Metric')
 
 
 def rename_columns(dfs: dict, mapping: dict) -> dict:
@@ -1150,56 +721,21 @@ def find_column_by_keyword(df: pd.DataFrame, keyword: str) -> str:
     raise KeyError(f"Column containing '{keyword}' not found in DataFrame: {df.columns}")
 
 
-def calculate_risk_metrics_final(performance_data: pd.DataFrame) -> dict:
+def calculate_risk_metrics_final(performance_data: pd.DataFrame,
+                                 periods_per_year: int = 12) -> dict:
     """
-    Computes Sharpe ratios, downside beta, tail metrics, maximum drawdown,
-    and comparisons of P&L to traded notional.
-
-    Args:
-        performance_data (pd.DataFrame): DataFrame with renamed columns.
-
-    Returns:
-        dict: Dictionary containing calculated risk metrics.
+    Same metrics as calculate_risk_metrics on a frame whose columns were
+    renamed by rename_columns.
     """
-    # Dynamically find the column names
     capital_col = find_column_by_keyword(performance_data, "capital")
     notional_col = find_column_by_keyword(performance_data, "notional")
-
-    performance_data = performance_data.copy()
-
-    # Compute returns
-    performance_data['returns'] = performance_data[capital_col].pct_change().dropna()
-
-    # Sharpe Ratio Calculation
-    sharpe_ratio = performance_data['returns'].mean() / performance_data['returns'].std() * np.sqrt(252)
-
-    # Downside Beta Calculation
-    market_downside = performance_data[performance_data['returns'] < 0]['returns']
-    downside_beta = market_downside.cov(performance_data['returns']) / market_downside.var() if len(
-        market_downside) > 0 else np.nan
-
-    # Maximum Drawdown Calculation
-    cumulative_capital = performance_data[capital_col].cummax()
-    drawdown = (performance_data[capital_col] - cumulative_capital) / cumulative_capital
-    max_drawdown = drawdown.min()
-
-    # Tail Risk Metrics (5% VaR & CVaR)
-    var_5 = np.percentile(performance_data['returns'].dropna(), 5)
-    cvar_5 = performance_data['returns'][performance_data['returns'] <= var_5].mean()
-
-    # P&L to Notional Comparison
-    pl_to_notional = (performance_data[capital_col].diff() / performance_data[notional_col]).mean()
-
-    metrics = {
-        'Sharpe Ratio': sharpe_ratio,
-        'Downside Beta': downside_beta,
-        'Max Drawdown': max_drawdown,
-        'VaR 5%': var_5,
-        'CVaR 5%': cvar_5,
-        'P&L to Notional': pl_to_notional
-    }
-
-    return metrics
+    try:
+        market = performance_data[find_column_by_keyword(performance_data, "mkt_ret")]
+    except KeyError:
+        market = None
+    return _risk_metrics(performance_data[capital_col],
+                         performance_data[notional_col],
+                         market, periods_per_year)
 
 
 def calculate_risk_metrics_for_all(dfs: dict, mapping: dict) -> pd.DataFrame:
