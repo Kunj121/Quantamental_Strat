@@ -1,9 +1,7 @@
-import pandas as pd
 import itertools
 
-
-from Quandl import *
-import Quandl.Quandl_Python_Tables_API as quandl_api
+import numpy as np
+import pandas as pd
 
 
 
@@ -14,14 +12,18 @@ def calc_ratios_report(df):
     merged['per_end_date'] = pd.to_datetime(merged['per_end_date'])
     merged['debt'] = merged['net_lterm_debt'].fillna(merged['tot_lterm_debt'])
     merged['EPS'] = merged['eps_diluted_net'].fillna(merged['basic_net_eps'])
-    merged['EPS'] = merged['EPS'].apply(lambda x: max(x, 0.001))
     merged['R'] = merged['ret_invst'] * (merged['debt'] +merged['mkt_val'])
     merged = batch_process(merged)
     merged['price_ratio'] = merged['adj_close'] / merged['quarter_prices']
     merged['daily_mkt_val'] = merged['mkt_val'] * merged['price_ratio']
-    merged['daily D/M'] = (merged['tot_debt_tot_equity'] * merged['mkt_val']) / merged['daily_mkt_val']
+    # Debt over today's market value. The old formula multiplied book
+    # debt/equity by the quarter-end market value, which is not debt.
+    merged['daily D/M'] = merged['debt'] / merged['daily_mkt_val']
     merged['daily_roi'] = merged['R'] / (merged['debt'] + merged['daily_mkt_val'])
-    merged['daily P/E'] = merged['adj_close'] / merged['EPS']
+    # P/E is undefined for non-positive earnings. The old 0.001 EPS floor gave
+    # every loss-maker a P/E of ~1000x its price and put them all in the top
+    # bucket, ranked by share price. They are now NaN and drop out of P/E ranks.
+    merged['daily P/E'] = (merged['adj_close'] / merged['EPS']).where(merged['EPS'] > 0)
 #
     merged = merged[[
     'ticker',
@@ -53,51 +55,28 @@ def calc_ratios_report(df):
 
 
 def process_ticker(group):
-    """Efficiently calculate quarter-end prices for each ticker."""
-    # Work with the subset of columns required for calculations
-    per_end_price = group.copy()
+    """
+    Price on the last trading day on or before each row's period-end date.
 
-    # Initialize 'quarter_price_2' column
-    per_end_price['quarter_price'] = None
-
-    # Get unique period-end dates
-    unique_dates = per_end_price['per_end_date'].dropna().unique()
-
-    # Select prices for unique period-end dates
-    prices_at_dates = per_end_price.loc[per_end_price['date'].isin(unique_dates), ['date', 'adj_close']]
-    prices_at_dates.rename(columns={'date': 'per_end_date'}, inplace=True)
-
-    # Merge prices back into the original DataFrame
-    group_test = per_end_price.merge(prices_at_dates, on='per_end_date', how='left')
-
-    # Forward-fill missing values for quarter-end prices
-    group_test['quarter_prices'] = group_test['adj_close_y'].ffill()
-
-    # Return only the required columns
-    return group_test
-
+    Quarter ends often fall on a weekend (2018-03-31, 2018-06-30, 2018-09-30).
+    The old exact-date match found no price there and forward-filled the
+    previous quarter's price, so the daily scaling was off by a whole quarter.
+    """
+    g = group.sort_values('date').copy()
+    px = g[['date', 'adj_close']].dropna()
+    per_end = g['per_end_date'].values
+    idx = np.searchsorted(px['date'].values, per_end, side='right') - 1
+    prices = px['adj_close'].values
+    quarter = np.where(idx >= 0, prices[np.clip(idx, 0, None)], np.nan) if len(prices) else np.full(len(g), np.nan)
+    quarter = np.where(pd.isna(per_end), np.nan, quarter)
+    g['quarter_prices'] = quarter
+    return g
 
 
 def batch_process(df, batch_size=50):
-    """Process tickers in batches for efficiency."""
-    unique_tickers = df['ticker'].unique()
-    results = []
-    for i in range(0, len(unique_tickers), batch_size):
-        batch_tickers = unique_tickers[i:i + batch_size]
-        batch_df = df[df['ticker'].isin(batch_tickers)]
-
-        # Apply processing logic for each batch
-        processed_batch = batch_df.groupby('ticker', group_keys=False).apply(process_ticker)
-        results.append(processed_batch)
-
-    final = pd.concat(results, ignore_index=True)
-    final.drop(columns='adj_close_y', inplace=True)
-    final.rename(columns={'adj_close_x': 'adj_close'}, inplace=True)
-
-    return final
-
-
-
+    """Attach quarter-end prices ticker by ticker."""
+    parts = [process_ticker(g) for _, g in df.groupby('ticker', sort=False)]
+    return pd.concat(parts, ignore_index=True)
 
 
 def load_data(quandl_api):
@@ -124,7 +103,12 @@ def load_data(quandl_api):
     # Apply filters
     date_filter = '2017-01-01'
     mktv = mktv[(mktv['per_end_date'] > date_filter) & (mktv['mkt_val'] * 1000 > 1e6)]
-    fr = fr[(fr['per_end_date'] > date_filter) & (fr['tot_debt_tot_equity'] > 0.1)]
+    fr = fr[fr['per_end_date'] > date_filter]
+    # The spec is leverage above 0.1 "at some point", a ticker-level test.
+    # Filtering rows dropped every low-leverage quarter, so merge_asof then
+    # carried an older quarter's fundamentals forward in its place.
+    levered = fr.groupby('ticker')['tot_debt_tot_equity'].max()
+    fr = fr[fr['ticker'].isin(levered[levered > 0.1].index)]
     fc = fc[fc['per_end_date'] > date_filter]
     shrs = shrs[shrs['per_end_date'] > date_filter]
 
@@ -189,6 +173,7 @@ def stock_prices(sample_tickers, download = False):
     Ensures only sample tickers from the fundamental data are being used
     """
     if download:
+       import Quandl.Quandl_Python_Tables_API as quandl_api
        stock_prices = quandl_api.fetch_quandl_table("QUOTE/MEDIA", avoid_download=True)
        stock_prices = stock_prices[stock_prices['date'] > '2017-01-01']
        stock_prices = stock_prices[['ticker', 'adj_close', 'date']]
